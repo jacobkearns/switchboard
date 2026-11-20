@@ -49,6 +49,7 @@ nav = [
     { "Run a build room" = "guide/build-room.md" },
     { "Run overnight" = "guide/overnight.md" },
     { "Attachments" = "guide/attachments.md" },
+    { "Live runs" = "guide/live-runs.md" },
     { "Reference links" = "guide/reference-links.md" },
     { "Backups and restore" = "guide/backups.md" },
   ] },

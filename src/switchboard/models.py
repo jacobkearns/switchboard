@@ -562,6 +562,7 @@ class StoredFile:
     created_at: float
     stored_at: float | None
     upload_expires_at: float | None = None
+    live: bool = False  # the log of a run, streamed while it runs (§65)
 
     @classmethod
     def from_row(cls, r: sqlite3.Row) -> "StoredFile":
@@ -580,6 +581,7 @@ class StoredFile:
             created_at=r["created_at"],
             stored_at=r["stored_at"],
             upload_expires_at=r["upload_expires_at"] if "upload_expires_at" in keys else None,
+            live=bool(r["live"]) if "live" in keys else False,
         )
 
 

@@ -24,12 +24,17 @@ from pathlib import Path
 from typing import Any
 
 from switchboard.paths import ensure_private_dir
+from switchboard.redact import redact
 
 log = logging.getLogger("switchboard.files")
 
 DAY_S = 86400.0
 UPLOAD_TTL_S = 600.0
 DOWNLOAD_TTL_S = 600.0
+STREAM_MAX_S = 6 * 3600.0  # how long a started run may stream before its link stops (§65)
+LIVE_TAIL = 64 * 1024  # characters of a running log a page that opens late is sent
+LIVE_FRAME = 32 * 1024  # characters one frame carries; the rest is in the log
+LIVE_WHERE = "live"
 RETENTION_DEFAULT = 30
 RETENTION_MAX = 365
 RETENTION_KEY = "files_retention_days"
@@ -115,6 +120,18 @@ def share_line(name: str, path: str, base: str, token: str) -> str:
     return f"To share {name}, run: curl --fail -T {upload_path_word(path)} {base}/api/upload/{token}"
 
 
+def stream_line(name: str, base: str, token: str) -> str:
+    """The one line ``say()`` adds for a live artifact (§65): pipe a command's output into the room.
+
+    ``tee /dev/stderr`` keeps the output in the agent's own terminal too, and the closing ``[exit N]`` line
+    is how the page knows the command's status. ``<command>`` is left for the agent to fill in: the name
+    on the card is a label, and is never put into a shell line."""
+    return (
+        f'To stream {name} live, run: {{ <command>; echo "[exit $?]"; }} 2>&1 | tee /dev/stderr'
+        f" | curl --fail -sS -T - {base}/api/upload/{token}"
+    )
+
+
 def download_line(base: str, file_id: str, token: str) -> str:
     """The one line ``read()`` or a delivery adds so this agent can fetch the file."""
     return f"download: {base}/api/files/{file_id}?t={token}"
@@ -151,6 +168,8 @@ class ArtifactLine:
 
     @property
     def kind(self) -> str:
+        if self.where == LIVE_WHERE:
+            return "live"
         low = self.where.lower()
         if low.startswith("http://") or low.startswith("https://"):
             return "url"
@@ -342,6 +361,65 @@ class Spool:
             self._out.close()
 
 
+_ANSI = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\\\)|[@-Z\\\\-_])")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+EXIT_RE = re.compile(r"^\[exit (\d{1,3})\]$")
+
+
+def clean_line(raw: str) -> str:
+    """One terminal line as text: colours and cursor moves gone, a carriage return keeping what was
+    drawn last (a progress bar shows its final state), no other control character."""
+    line = _ANSI.sub("", raw)
+    if "\r" in line:
+        parts = [p for p in line.split("\r") if p]
+        line = parts[-1] if parts else ""
+    return _CONTROL.sub("", line)
+
+
+class LiveTap:
+    """What a running command printed, as the room may see it (§65).
+
+    Bytes go in as they arrive; whole lines come out, decoded, cleaned and redacted, so a secret split
+    across two chunks is still one line when it is checked. A line longer than ``LIVE_FRAME`` is let
+    out in pieces. The last ``LIVE_TAIL`` characters are kept for a page that opens while it runs."""
+
+    def __init__(self) -> None:
+        import codecs
+
+        self._dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._rest = ""
+        self.tail = ""
+        self.exit_code: int | None = None
+        self.redacted: list[str] = []
+
+    def feed(self, chunk: bytes, *, final: bool = False) -> str:
+        text = self._rest + self._dec.decode(chunk, final=final)
+        lines = text.split("\n")
+        self._rest = "" if final else lines.pop()
+        if len(self._rest) > LIVE_FRAME:
+            lines.append(self._rest)
+            self._rest = ""
+        if final and lines and lines[-1] == "":
+            lines.pop()
+        out: list[str] = []
+        for raw in lines:
+            line = clean_line(raw)
+            m = EXIT_RE.fullmatch(line.strip())
+            if m:
+                self.exit_code = int(m.group(1))
+            line, kinds = redact(line)
+            for kind in kinds:
+                if kind not in self.redacted:
+                    self.redacted.append(kind)
+            out.append(line + "\n")
+        got = "".join(out)
+        self.tail = (self.tail + got)[-LIVE_TAIL:]
+        return got
+
+    def finish(self) -> str:
+        return self.feed(b"", final=True)
+
+
 class Attachments:
     """The broker's files: rows, bytes, one-time grants, and the retention sweep."""
 
@@ -352,6 +430,7 @@ class Attachments:
         self.cfg = cfg
         self.base = base.rstrip("/")
         self.hub = hub
+        self.live: dict[str, LiveTap] = {}  # runs streaming now, by file id (§65)
 
     def ensure(self) -> None:
         self.folder.ensure()
@@ -392,8 +471,9 @@ class Attachments:
         ids: list[str] = []
         now = self.clock.now()
         for art in artifact_lines(text):
-            if art.kind != "path":
+            if art.kind not in ("path", "live"):
                 continue
+            live = art.kind == "live"
             if art.byte_size is not None and art.byte_size > self.max_bytes:
                 notes.append(f"{art.name} is larger than {self.cfg.files.max_mb} MB, so it was not accepted")
                 continue
@@ -411,15 +491,19 @@ class Attachments:
                 state="pending",
                 created_at=now,
                 stored_at=None,
+                live=live,
             )
             self.store.grant_insert(
                 token_hash=hashed,
                 file_id=file_id,
-                kind="upload",
+                kind="stream" if live else "upload",
                 expires_at=now + UPLOAD_TTL_S,
             )
             ids.append(file_id)
-            notes.append(share_line(art.name, art.where, self.base, token))
+            if live:
+                notes.append(stream_line(art.name, self.base, token))
+            else:
+                notes.append(share_line(art.name, art.where, self.base, token))
             log.info("upload offered for file %s in room %d", file_id, room_id)
         return ids, "\n".join(notes)
 
@@ -448,6 +532,91 @@ class Attachments:
         if room_left <= 0:
             return None, (413, f"this room's files would pass {self.cfg.files.room_mb} MB")
         return got, min(self.max_bytes, room_left)
+
+    def is_stream(self, token: str) -> bool:
+        grant = self.store.grant_get(token_hash(token))
+        return grant is not None and grant.kind == "stream"
+
+    def begin_stream(self, token: str) -> tuple[Any, int] | tuple[None, tuple[int, str]]:
+        """Start a live run (§65): the link is used now, once, and may stream for ``STREAM_MAX_S``.
+        The pending file and the most bytes its log may hold, or an error pair."""
+        grant = self.store.grant_get(token_hash(token))
+        if grant is None or grant.kind != "stream":
+            return None, (404, "no such upload")
+        now = self.clock.now()
+        if grant.used_at is not None:
+            return None, (409, "this upload link was already used")
+        if now >= grant.expires_at:
+            return None, (410, "this upload link has expired")
+        got = self.store.file_get(grant.file_id)
+        if got is None or got.state != "pending" or not got.live:
+            return None, (404, "no such upload")
+        room_left = self.room_cap - self.store.room_stored_bytes(got.room_id)
+        if room_left <= 0:
+            return None, (413, f"this room's files would pass {self.cfg.files.room_mb} MB")
+        if not self.store.grant_begin_stream(grant.token_hash, now, now + STREAM_MAX_S):
+            return None, (409, "this upload link was already used")
+        self.live[got.id] = LiveTap()
+        log.info("run %s started streaming", got.id)
+        return got, min(self.max_bytes, room_left)
+
+    def stream_text(self, got: Any, text: str) -> None:
+        """Lines a run just printed, to every page following its room. Nothing when there are none."""
+        if text:
+            self._live_frame(got, {"text": text[-LIVE_FRAME:]})
+
+    def end_stream(
+        self, got: Any, part: Path | None, size: int, digest: str, why: str = ""
+    ) -> tuple[int, str]:
+        """The run is over. Its log is kept like any file when it arrived whole; otherwise it is dropped
+        and ``why`` says what happened. Either way the page is told, with the exit code it printed."""
+        tap = self.live.pop(got.id, None)
+        exit_code = tap.exit_code if tap is not None else None
+        if part is None or why:
+            if part is not None:
+                part.unlink(missing_ok=True)
+            self.store.delete_file(got.id)
+            self.folder.delete(got.id)
+            self._live_frame(got, {"done": True, "exit": exit_code, "error": why or "the stream was cut off"})
+            log.info("run %s ended without a log", got.id)
+            return 413 if why else 400, why or "the stream was cut off"
+        if self.store.room_stored_bytes(got.room_id) + size > self.room_cap:
+            return self.end_stream(
+                got, part, size, digest, f"this room's files would pass {self.cfg.files.room_mb} MB"
+            )
+        self.folder.adopt(got.id, part)
+        stored = self.store.file_mark_stored(
+            got.id, size=size, sha256=digest, content_type="text/plain", stored_at=self.clock.now()
+        )
+        self._live_frame(got, {"done": True, "exit": exit_code})
+        if stored is not None:
+            self._notify(stored)
+        log.info("run %s stored (%d bytes)", got.id, size)
+        note = f"stored {got.name} ({size} bytes)"
+        if tap is not None and tap.redacted:
+            note += f"; removed what looks like a secret ({', '.join(tap.redacted)})"
+        return 201, note
+
+    def live_view(self, file_id: str) -> dict[str, Any] | None:
+        """What a page that opens while a run streams is sent: its tail so far, or nothing yet for a run
+        whose link was not started. None once it is over, or for a file that is not a run."""
+        tap = self.live.get(file_id)
+        if tap is not None:
+            return {"text": tap.tail, "running": True}
+        got = self.store.file_get(file_id)
+        if got is not None and got.live and got.state == "pending":
+            return {"text": "", "running": False}
+        return None
+
+    def _live_frame(self, got: Any, data: dict[str, Any]) -> None:
+        if self.hub is None:
+            return
+        room = self.store.room_by_id(got.room_id)
+        if room is None:
+            return
+        fresh = self.store.file_get(got.id)
+        mid = fresh.message_id if fresh is not None else got.message_id
+        self.hub.file_live(room.name, {"message_id": mid, "file": got.id, **data})
 
     def length_refusal(self, declared: int, limit: int) -> tuple[int, str] | None:
         if declared > self.max_bytes:
@@ -597,7 +766,7 @@ class Attachments:
                     row = self.store.file_get(art.file_id)
                     if row is not None and row.state == "stored" and (mid is None or row.message_id == mid):
                         chosen = row
-                elif art.kind == "path" and art.name in by_name:
+                elif art.kind in ("path", "live") and art.name in by_name:
                     chosen = by_name[art.name]
                 if chosen is None or chosen.id in seen:
                     continue
@@ -646,5 +815,13 @@ class Attachments:
             return
         self.hub.file_stored(
             room.name,
-            {"message_id": got.message_id, "file": {"id": got.id, "name": got.name, "state": "stored"}},
+            {
+                "message_id": got.message_id,
+                "file": {
+                    "id": got.id,
+                    "name": got.name,
+                    "state": "stored",
+                    **({"live": True} if got.live else {}),
+                },
+            },
         )

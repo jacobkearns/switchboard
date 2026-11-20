@@ -2807,6 +2807,8 @@ def install(app: FastAPI, state: "BrokerState") -> None:
         if not upload_path(request.url.path):
             return PlainTextResponse("no such upload\n", status_code=404, headers=NO_STORE)
         att = state.attachments
+        if att.is_stream(token):
+            return await _stream_put(request, token)
         begun = att.begin_upload(token)
         if begun[0] is None:
             status, message = begun[1]
@@ -2835,6 +2837,59 @@ def install(app: FastAPI, state: "BrokerState") -> None:
             token, part, size, digest, request.headers.get("content-type") or ""
         )
         return PlainTextResponse(message + "\n", status_code=status, headers=NO_STORE)
+
+    async def _stream_put(request: Request, token: str) -> Response:
+        """A run's output, piped in while it runs (§65). Each request chunk is cleaned and redacted
+        line by line (``LiveTap``), sent to the room's pages, and spooled; the log that is kept is
+        exactly what the room saw. The link is used when the stream starts, so it streams once."""
+        att = state.attachments
+        begun = att.begin_stream(token)
+        if begun[0] is None:
+            status, message = begun[1]
+            return PlainTextResponse(message + "\n", status_code=status, headers=NO_STORE)
+        row, limit = begun
+        tap = att.live[row.id]
+        part = att.folder.part_path(new_part_id())
+        spool = Spool(part, limit)
+        try:
+            async for chunk in request.stream():
+                text = tap.feed(chunk)
+                if not spool.write(text.encode()):
+                    status, message = att.end_stream(
+                        row, None, 0, "", f"the log passed {limit // (1024 * 1024)} MB"
+                    )
+                    return PlainTextResponse(message + "\n", status_code=status, headers=NO_STORE)
+                att.stream_text(row, text)
+            text = tap.finish()
+            if not spool.write(text.encode()):
+                status, message = att.end_stream(
+                    row, None, 0, "", f"the log passed {limit // (1024 * 1024)} MB"
+                )
+                return PlainTextResponse(message + "\n", status_code=status, headers=NO_STORE)
+            att.stream_text(row, text)
+            size, digest = spool.finish()
+        except Exception:
+            spool.abort()
+            att.end_stream(row, None, 0, "")
+            raise
+        status, message = att.end_stream(row, part, size, digest)
+        return PlainTextResponse(message + "\n", status_code=status, headers=NO_STORE)
+
+    @app.get("/api/files/{file_id}/live")
+    async def file_live(request: Request, file_id: str) -> Response:
+        """The tail of a run streaming now (§65), for a page that opened after it started. Signed-in
+        people who can read the room only; a run that is over, or a room they can't read, is a 404."""
+        w = who(request)
+        if w is None or w.must_reset:
+            return unauthorized()
+        row = state.store.file_get(file_id) if FILE_ID_RE.fullmatch(file_id) else None
+        room = state.store.room_by_id(row.room_id) if row is not None else None
+        if room is None or not state.service.visible(room, viewer(request)):
+            return _err(404, "not_found", "no such run")
+        view = state.attachments.live_view(file_id)
+        if view is None:
+            return _err(404, "not_found", "no such run")
+        return JSONResponse(view, headers={"Cache-Control": "private, no-store"})
 
     @app.get("/api/files/{file_id}")
     async def file_get(request: Request, file_id: str) -> Response:

@@ -365,7 +365,7 @@ def test_every_old_home_upgrades_to_a_fresh_homes_schema(tmp_path: Path, fixture
         con.close()
 
 
-def test_a_home_at_65_is_stamped_and_schemas_66_to_71_change_only_what_they_add(tmp_path: Path) -> None:
+def test_a_home_at_65_is_stamped_and_schemas_66_to_72_change_only_what_they_add(tmp_path: Path) -> None:
     """A home a release before the baseline left at 65 is stamped, not rebuilt. Schema 66 (Postgres's search
     index, #1028) changes nothing on SQLite but the version, schema 67 (cloud agents, §49.16, #1054) only
     adds ``rooms.cloud_agents`` and ``agent_tokens.cloud``, each off for every row there (schema 71, #1077,
@@ -373,17 +373,18 @@ def test_a_home_at_65_is_stamped_and_schemas_66_to_71_change_only_what_they_add(
     sign-in, #1055) only adds
     ``agent_tokens.signed_in_from``, NULL for every token, and schema 69 (a routine wake, #1060) only adds the
     empty table ``routine_wakes`` (keyed by a token's named agent, schema 70, #1064, which renames no session
-    here, since the home has no cloud agent): every other table and row is byte for byte what it was, after a
-    verified ``.v65.bak`` of the home as it was, and a second start does nothing. Fails if a revision touched
-    anything else of SQLite's schema or its FTS5 index, turned a room or a token on, or ran without its
-    backup."""
+    here, since the home has no cloud agent), and schema 72 (live runs, §65) only adds ``files.live``, 0 for
+    every file, and ``stream`` to ``file_grants.kind``'s CHECK: every other table and row is byte for byte
+    what it was, after a verified ``.v65.bak`` of the home as it was, and a second start does nothing. Fails
+    if a revision touched anything else of SQLite's schema or its FTS5 index, turned a room or a token on, or
+    ran without its backup."""
     path = tmp_path / "switchboard.db"
     home_at_65(path)
     before = dump(path)
     con = db.open_db(path)
     try:
         assert recorded(con) == [HEAD]
-        assert db.schema_version(con) == 71
+        assert db.schema_version(con) == 72
         assert [tuple(r) for r in con.execute("SELECT cloud_agents FROM rooms")] == [(1,)]
         assert con.execute("SELECT count(*) FROM routine_wakes").fetchone()[0] == 0
     finally:
@@ -397,11 +398,12 @@ def test_a_home_at_65_is_stamped_and_schemas_66_to_71_change_only_what_they_add(
         "rooms": " cloud_agents INTEGER NOT NULL DEFAULT 0 CHECK(cloud_agents IN (0, 1))",
         "agent_tokens": " cloud INTEGER NOT NULL DEFAULT 0 CHECK(cloud IN (0, 1)),"
         " signed_in_from TEXT CHECK(signed_in_from IS NULL OR length(signed_in_from) BETWEEN 1 AND 200)",
+        "files": " live INTEGER NOT NULL DEFAULT 0 CHECK(live IN (0, 1))",
     }
     want = []
     for line in before:
         if line in version:
-            want.append(line.replace("'65'", "'71'"))
+            want.append(line.replace("'65'", "'72'"))
         elif any(line.startswith(f"CREATE TABLE {t}(") for t in added):
             table = line.split("(", 1)[0].removeprefix("CREATE TABLE ")
             want.append(line.removesuffix(");") + "," + added[table] + ");")
@@ -409,6 +411,8 @@ def test_a_home_at_65_is_stamped_and_schemas_66_to_71_change_only_what_they_add(
             want.append(line.removesuffix(");") + ",1);")  # 71 opens it
         elif line.startswith("CREATE TABLE participants("):
             want.append(line.replace("'grok','test'", "'grok','cloud','test'", 1))
+        elif line.startswith("CREATE TABLE file_grants("):
+            want.append(line.replace("'upload','download')", "'upload','download','stream')", 1))
         else:
             want.append(line)
     assert [_ws(x) for x in after] == [_ws(x) for x in want]
@@ -691,7 +695,7 @@ def test_schema_70_names_a_cloud_tokens_one_agent_and_moves_its_wake_to_it(tmp_p
     con.close()
     con = db.open_db(path)
     try:
-        assert db.schema_version(con) == 71 and recorded(con) == [HEAD]
+        assert db.schema_version(con) == 72 and recorded(con) == [HEAD]
         keys = dict(con.execute(KEYS).fetchall())
         names = {r[0] for r in con.execute(NAMES, {"p": ids["p"]})}
         assert_named(keys, names, [tuple(r) for r in con.execute(WAKES)], ids)
@@ -722,7 +726,7 @@ def test_schema_70_names_a_cloud_tokens_one_agent_on_postgres(postgres_engine: s
         sql.close()
     with postgres_engine.begin() as c:
         back_to_69(lambda q, p: c.execute(sa.text(q), p), ids, V69_ROUTINE_WAKES_PG)
-    assert schema_revisions.upgrade_postgres(postgres_engine) == 71
+    assert schema_revisions.upgrade_postgres(postgres_engine) == 72
     with postgres_engine.connect() as c:
         keys = {r[0]: r[1] for r in c.execute(sa.text(KEYS))}
         names = {r[0] for r in c.execute(sa.text(NAMES), {"p": ids["p"]})}
@@ -763,7 +767,7 @@ def test_schema_71_opens_every_existing_room_to_cloud_agents(tmp_path: Path) -> 
     con.close()
     con = db.open_db(path)
     try:
-        assert db.schema_version(con) == 71 and recorded(con) == [HEAD]
+        assert db.schema_version(con) == 72 and recorded(con) == [HEAD]
         assert [tuple(r) for r in con.execute("SELECT cloud_agents FROM rooms ORDER BY id")] == [(1,)] * 3
         made = Store(con, FakeClock()).create_room("#new", "alice", 0, 20)
         assert made.cloud_agents is True
@@ -790,7 +794,7 @@ def test_schema_71_opens_every_existing_room_on_postgres(postgres_engine: sa.Eng
     with postgres_engine.begin() as c:
         back_to_70(lambda q, p: c.execute(sa.text(q), p))
         assert c.execute(sa.text("SELECT count(*) FROM rooms WHERE cloud_agents=0")).scalar() == 3
-    assert schema_revisions.upgrade_postgres(postgres_engine) == 71
+    assert schema_revisions.upgrade_postgres(postgres_engine) == 72
     with postgres_engine.connect() as c:
         assert c.execute(sa.text("SELECT count(*) FROM rooms WHERE cloud_agents=1")).scalar() == 3
     sql = store_engine.PostgresStatements(postgres_engine)
@@ -798,3 +802,110 @@ def test_schema_71_opens_every_existing_room_on_postgres(postgres_engine: sa.Eng
         assert Store.on_postgres(sql, FakeClock()).create_room("#new", "alice", 0, 20).cloud_agents is True
     finally:
         sql.close()
+
+
+# ---------------------------------------------------------------- schema 72: live runs (§65)
+LIVE_FILE = (
+    "INSERT INTO files(id, room_id, name, size, sha256, content_type, uploader_name, uploader_kind, state,"
+    " created_at) VALUES(:id, :room, 'tests.log', 5, NULL, '', 'claude-1', 'agent', :state, 1.0)"
+)
+LIVE_GRANT = "INSERT INTO file_grants(token_hash, file_id, kind, expires_at) VALUES(:t, :f, :kind, 2.0)"
+
+
+def plant_files(run: Any, room: int) -> None:
+    """A stored file, and a pending one with its upload grant, as a home at 71 has them."""
+    run(LIVE_FILE, {"id": "ab" * 16, "room": room, "state": "stored"})
+    run(LIVE_FILE, {"id": "12" * 16, "room": room, "state": "pending"})
+    run(LIVE_GRANT, {"t": "cd" * 32, "f": "12" * 16, "kind": "upload"})
+
+
+def test_schema_72_adds_live_files_and_the_stream_grant_and_keeps_every_row(tmp_path: Path) -> None:
+    """A home at 71 with two files and a grant: after schema 72 both files and the grant are there, neither
+    file is live, a stream grant is accepted and an unknown kind still refused, a live value other than 0 or 1
+    is refused, and the backup is the schema-71 file with the old CHECK. Fails if the revision copies a table
+    and drops a row, or leaves the CHECK as it was."""
+    from conftest import FakeClock
+
+    from switchboard.store import Store
+
+    path = tmp_path / "switchboard.db"
+    con = db.open_db(path)
+    room = Store(con, FakeClock()).create_room("#build", "alice", 0, 20).id
+    plant_files(lambda q, p: con.execute(q, p), room)
+    con.execute("ALTER TABLE files DROP COLUMN live")
+    con.execute("PRAGMA writable_schema=ON")
+    con.execute(
+        "UPDATE sqlite_master SET sql=replace(sql, ?, ?) WHERE type='table' AND name='file_grants'",
+        ("'upload','download','stream')", "'upload','download')"),
+    )
+    cookie = con.execute("PRAGMA schema_version").fetchone()[0]
+    con.execute(f"PRAGMA schema_version={cookie + 1}")
+    con.execute("PRAGMA writable_schema=RESET")
+    con.execute("UPDATE meta SET value='71' WHERE key='schema_version'")
+    con.execute("UPDATE alembic_version SET version_num='schema_71'")
+    con.commit()
+    con.close()
+
+    con = db.open_db(path)
+    try:
+        assert db.schema_version(con) == 72 and recorded(con) == [HEAD]
+        assert dict(con.execute("SELECT id, live FROM files").fetchall()) == {"ab" * 16: 0, "12" * 16: 0}
+        assert con.execute("SELECT count(*) FROM file_grants").fetchone()[0] == 1
+        con.execute(LIVE_GRANT, {"t": "ef" * 32, "f": "12" * 16, "kind": "stream"})
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(LIVE_GRANT, {"t": "01" * 32, "f": "12" * 16, "kind": "nope"})
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute("UPDATE files SET live=2 WHERE id=:id", {"id": "ab" * 16})
+        assert list(con.execute("PRAGMA foreign_key_check")) == []
+    finally:
+        con.close()
+    backup = sqlite3.connect(tmp_path / "switchboard.db.v71.bak")
+    try:
+        old = backup.execute("SELECT sql FROM sqlite_master WHERE name='file_grants'").fetchone()[0]
+        assert "'stream'" not in old
+        assert backup.execute("SELECT count(*) FROM files").fetchone()[0] == 2
+    finally:
+        backup.close()
+
+
+@pytest.mark.postgres
+def test_schema_72_adds_live_files_and_the_stream_grant_on_postgres(postgres_engine: sa.Engine) -> None:
+    """The same upgrade from 71 on Postgres, from a database an older baseline made (no ``live``, the old
+    CHECK): the rows stay, ``live`` is 0, a stream grant is accepted and an unknown kind refused, and the
+    database matches the declaration. Fails if the revision runs only on SQLite."""
+    from conftest import FakeClock
+
+    from switchboard import store_engine
+    from switchboard.store import Store
+
+    schema_revisions.upgrade_postgres(postgres_engine)
+    sql = store_engine.PostgresStatements(postgres_engine)
+    try:
+        room = Store.on_postgres(sql, FakeClock()).create_room("#build", "alice", 0, 20).id
+    finally:
+        sql.close()
+    with postgres_engine.begin() as c:
+        plant_files(lambda q, p: c.execute(sa.text(q), p), room)
+        c.execute(sa.text("ALTER TABLE files DROP COLUMN live"))
+        name = c.execute(
+            sa.text(
+                "SELECT conname FROM pg_constraint WHERE conrelid = 'file_grants'::regclass AND contype = 'c'"
+                " AND pg_get_constraintdef(oid) LIKE '%kind%'"
+            )
+        ).scalar_one()
+        c.execute(sa.text(f'ALTER TABLE file_grants DROP CONSTRAINT "{name}"'))
+        c.execute(
+            sa.text(
+                f"ALTER TABLE file_grants ADD CONSTRAINT \"{name}\" CHECK (kind IN ('upload','download'))"
+            )
+        )
+        c.execute(sa.text("UPDATE meta SET value='71' WHERE key='schema_version'"))
+        c.execute(sa.text("UPDATE alembic_version SET version_num='schema_71'"))
+    assert schema_revisions.upgrade_postgres(postgres_engine) == 72
+    with postgres_engine.begin() as c:
+        rows = dict(c.execute(sa.text("SELECT id, live FROM files")).all())
+        assert rows == {"ab" * 16: 0, "12" * 16: 0}
+        c.execute(sa.text(LIVE_GRANT), {"t": "ef" * 32, "f": "12" * 16, "kind": "stream"})
+    with pytest.raises(sa.exc.IntegrityError), postgres_engine.begin() as c:
+        c.execute(sa.text(LIVE_GRANT), {"t": "01" * 32, "f": "12" * 16, "kind": "nope"})
+    assert_same(reflected_shape(postgres_engine), metadata_shape(postgres_engine.dialect))

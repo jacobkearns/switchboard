@@ -164,7 +164,12 @@ def with_files(d: dict[str, Any], files: list[Any]) -> dict[str, Any]:
     Messages are not edited. A local path stays in the text; the page matches it to this list.
     A ``switchboard:file/<id>`` line is itself the link. Tokens are never included.
     """
-    shown = [{"id": f.id, "name": f.name, "state": f.state} for f in files if f.state == "stored"]
+    shown: list[dict[str, Any]] = []
+    for f in files:
+        if f.state == "stored":
+            shown.append({"id": f.id, "name": f.name, "state": f.state, **({"live": True} if f.live else {})})
+        elif f.live:  # a run streaming now, or about to (§65): the page shows its card as live
+            shown.append({"id": f.id, "name": f.name, "state": f.state, "live": True})
     if shown:
         d["files"] = shown
     return d

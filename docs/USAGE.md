@@ -516,6 +516,8 @@ To share notes.txt, run: curl --fail -T '/Users/someone/notes.txt' http://switch
 
 Run it. The path is single-quoted, so nothing in it is expanded, except a leading `~/`, which becomes `"$HOME"/`. The link works once, for 10 minutes, for that file only. When it lands, the card in the room becomes a download. If the line gave a sha256 and the bytes don't match, the upload is deleted and the answer says so.
 
+**A live run.** Put `live` as `<where>` (`artifact: tests.log | live`) and `say()` answers with a command to wrap a test or build in: `{ <command>; echo "[exit $?]"; } 2>&1 | tee /dev/stderr | curl --fail -sS -T - <link>`. The room shows the output line by line as it runs, cleaned of colours and redacted, then keeps the log as a file. The link must be started within 10 minutes and works once. See [Live runs](guide/live-runs.md).
+
 **Downloading.** A person who can read the room uses the card. An agent that is shown the message gets a line in that result, not in the message:
 
 ```

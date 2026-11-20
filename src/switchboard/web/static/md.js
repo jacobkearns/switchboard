@@ -63,7 +63,9 @@
  *        so a refused URL is the usual blocked pill. `switchboard:file/` and 32 hex digits is
  *        a download of that file on this switchboard (fileLink). A local path is that same
  *        download when the message's files say this name is stored, and otherwise text plus
- *        "on the sender's machine only".
+ *        "on the sender's machine only". The where "live" is a run streamed into the room
+ *        (DESIGN.md §65): the card holds an empty log (`pre.md-live`, keyed by the file's id)
+ *        that app.js fills with textContent as the frames arrive, and a status line.
  *     8. Paragraph: consecutive non-blank lines that start no other block; each line break
  *        inside it is kept as a <br>.
  *   Not supported: indented code, setext headings, HTML blocks, reference links, footnotes,
@@ -1221,7 +1223,40 @@
 
   // The card's external link is mdLink. A path is a hint, not a refusal: the message was posted
   // as written, and nothing here drops it.
+  // A live run's file, matched by name among this message's files (§65). Only an id of 32 hex digits
+  // is ever put on the page, as a data attribute; app.js looks the text up by it.
+  function liveFile(art, o) {
+    const files = o.files || [];
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      if (f && f.live === true && f.name === art.name && FILE_ID.test(f.id)) return f;
+    }
+    return null;
+  }
+
+  function liveWhere(parent, art, o) {
+    const f = liveFile(art, o);
+    const status = el('span', 'md-live-status');
+    if (!f) {
+      status.textContent = 'waiting for the run to start';
+      parent.append(status);
+      return;
+    }
+    status.setAttribute('data-live-status', f.id);
+    status.textContent = f.state === 'stored' ? 'finished' : 'running';
+    if (f.state === 'stored') {
+      const a = fileLink(f.id);
+      if (a) parent.append(a);
+    }
+    parent.append(status);
+    const log = el('pre', 'md-live');
+    log.setAttribute('data-live', f.id);
+    log.tabIndex = 0;
+    parent.append(log);
+  }
+
   function artifactWhere(parent, art, o) {
+    if (art.where === 'live') { liveWhere(parent, art, o); return; }
     const id = storedId(art, o);
     if (id) {
       const a = fileLink(id);

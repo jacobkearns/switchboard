@@ -95,6 +95,7 @@
     // name -> { name, slug, id, createdAt, lastId, msgs: [], members: [], settings: {},
     //           unread: 0 (addressed to me: the red count), quiet: false (other new agent chat) }
     rooms: new Map(),
+    live: new Map(),   // file id -> { text, done, exit, error, asked }: runs streamed into a room (§65)
     ncOpen: false,     // the Members group "Not connected (n)" is unfolded (#814)
     otherOpen: null,   // the sidebar's Other rooms is unfolded (§63); null: open only when they are in no room
     home: false,       // the home page is shown instead of a room (#626, §55); no room is active then
@@ -1050,6 +1051,7 @@
         box.append(md.render(String(text || ''), {
           mentions: lower, localHost: location.hostname || '', files: Array.isArray(files) ? files : [],
         }));
+        fillLive(box);
         return box;
       } catch (e) { box.replaceChildren(); }
     }
@@ -1074,6 +1076,56 @@
     if (spot) rowFocusBack(log, spot);
     if (stick) log.scrollTop = log.scrollHeight;
     else log.scrollTop = top;
+  }
+
+  // A run's live log (§65): md.js leaves an empty pre keyed by the file's id; its text lives here,
+  // so a re-render of the message keeps what already arrived. Text only, through textContent.
+  const LIVE_KEEP = 200000;  // characters a page keeps of one run; the stored log has the rest
+  function liveRun(id) {
+    let run = state.live.get(id);
+    if (!run) { run = { text: '', done: false, exit: null, error: '', asked: false }; state.live.set(id, run); }
+    return run;
+  }
+
+  function fillLive(root) {
+    if (typeof root.querySelectorAll !== 'function') return;  // the unit tests' small DOM has no selectors
+    root.querySelectorAll('pre.md-live[data-live]').forEach(function (pre) {
+      const id = pre.getAttribute('data-live');
+      const run = liveRun(id);
+      const status = root.querySelector('[data-live-status="' + id + '"]');
+      const stored = status && status.textContent === 'finished';
+      if (!run.asked && !run.text && !stored) {
+        run.asked = true;  // opened mid-run: ask once for what it printed so far
+        api('GET', '/api/files/' + id + '/live').then(function (got) {
+          if (got && typeof got.text === 'string' && !run.text) { run.text = got.text; paintLive(id); }
+        }).catch(function () { /* over already, or not ours: the card says finished or stays empty */ });
+      }
+      paintOne(pre, status, run, stored);
+    });
+  }
+
+  function paintOne(pre, status, run, stored) {
+    const log = pre;
+    const stick = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
+    log.textContent = run.text;
+    log.hidden = !run.text;
+    if (stick) log.scrollTop = log.scrollHeight;
+    if (!status) return;
+    let word = stored || run.done ? 'finished' : 'running';
+    if (run.exit !== null) word = run.exit === 0 ? 'passed (exit 0)' : 'failed (exit ' + run.exit + ')';
+    if (run.error) word = run.error;
+    status.textContent = word;
+    status.classList.toggle('ok', run.exit === 0);
+    status.classList.toggle('bad', (run.exit !== null && run.exit !== 0) || !!run.error);
+    status.classList.toggle('running', !(stored || run.done));
+  }
+
+  function paintLive(id) {
+    document.querySelectorAll('pre.md-live[data-live="' + id + '"]').forEach(function (pre) {
+      const card = pre.parentNode;
+      const status = card && card.querySelector('[data-live-status="' + id + '"]');
+      paintOne(pre, status, liveRun(id), false);
+    });
   }
 
   // Is m a continuation of prev: same sender, host and kind, within 5 minutes, same day, no reply.
@@ -4368,6 +4420,16 @@
       const held = filterFile(r, f.message_id, f.file, m);
       const drawn = held || (filterOf(r) ? null : m);
       if (drawn && r.name === state.active) refreshMsgText(drawn);
+    } else if (f.t === 'file_live') {
+      if (!r || typeof f.file !== 'string') return;
+      const run = liveRun(f.file);
+      if (typeof f.text === 'string') run.text = (run.text + f.text).slice(-LIVE_KEEP);
+      if (f.done === true) {
+        run.done = true;
+        run.exit = typeof f.exit === 'number' ? f.exit : null;
+        run.error = typeof f.error === 'string' ? f.error.slice(0, 200) : '';
+      }
+      if (r.name === state.active) paintLive(f.file);
     } else if (f.t === 'board') {
       if (r && whiteboard) {
         if (f.task) whiteboard.task(f.room, f.task);

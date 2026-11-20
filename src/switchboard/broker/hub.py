@@ -72,7 +72,15 @@ class WsSubscriber(Subscriber):
     and ``board``: a room's whiteboard changed (§56). ``review`` is the pull-request board, a
     different thing."""
 
-    kinds: frozenset[str] = Subscriber.kinds | {"review", "people", "pins", "icons", "file", "board"}
+    kinds: frozenset[str] = Subscriber.kinds | {
+        "review",
+        "people",
+        "pins",
+        "icons",
+        "file",
+        "file_live",
+        "board",
+    }
 
     def __init__(self) -> None:
         super().__init__()
@@ -161,6 +169,10 @@ class Hub:
     def file_stored(self, room: str, data: dict[str, Any]) -> int:
         """A pending upload finished: the page turns that message's card into a download (§53)."""
         return self.publish("file", room, data)
+
+    def file_live(self, room: str, data: dict[str, Any]) -> int:
+        """Lines a running command printed, or its end (§65): the page fills that message's live card."""
+        return self.publish("file_live", room, data)
 
     def pins(self, room: str, pins: list[dict[str, Any]]) -> int:
         """A room's pinned messages after a pin or an unpin (§48); the web UI subscribes to it."""

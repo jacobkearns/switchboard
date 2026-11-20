@@ -1178,9 +1178,9 @@ def _webhook_insert(cols: tuple[str, ...]) -> TextClause:
 # ---- files and their grants (§53)
 FILE_INSERT = text(
     "INSERT INTO files(id, room_id, name, size, sha256, content_type, uploader_name,"
-    " uploader_kind, message_id, state, created_at, stored_at)"
+    " uploader_kind, message_id, state, created_at, stored_at, live)"
     " VALUES(:id, :room, :name, :size, :sha256, :content_type, :uploader_name,"
-    " :uploader_kind, :message, :state, :created_at, :stored_at)"
+    " :uploader_kind, :message, :state, :created_at, :stored_at, :live)"
 )
 FILE_GET = text("SELECT * FROM files WHERE id=:id")
 # SQLite's DESC puts a NULL stored_at last and Postgres's first: NULLS LAST says SQLite's on both
@@ -1198,6 +1198,10 @@ GRANT_INSERT = text(
 )
 GRANT_GET = text("SELECT * FROM file_grants WHERE token_hash=:token_hash")
 GRANT_USE = text("UPDATE file_grants SET used_at=:used_at WHERE token_hash=:token_hash AND used_at IS NULL")
+GRANT_BEGIN_STREAM = text(
+    "UPDATE file_grants SET used_at=:now, expires_at=:until WHERE token_hash=:token_hash AND kind='stream'"
+    " AND used_at IS NULL AND expires_at > :now"
+)
 FILE_BIND = text("UPDATE files SET message_id=:message WHERE id=:id AND room_id=:room AND message_id IS NULL")
 FILE_MARK_STORED = text(
     "UPDATE files SET state='stored', size=:size, sha256=:sha256, content_type=:content_type,"
@@ -1207,7 +1211,7 @@ GRANTS_DELETE_OF_FILE = text("DELETE FROM file_grants WHERE file_id=:file")
 FILE_DELETE = text("DELETE FROM files WHERE id=:id")
 FILES_FOR_SWEEP = text(
     "SELECT f.*, (SELECT MIN(g.expires_at) FROM file_grants g"
-    " WHERE g.file_id=f.id AND g.kind='upload') AS upload_expires_at"
+    " WHERE g.file_id=f.id AND g.kind IN ('upload', 'stream')) AS upload_expires_at"
     " FROM files f WHERE f.state IN ('pending', 'stored')"
 )
 GRANTS_DELETE_EXPIRED = text("DELETE FROM file_grants WHERE expires_at<=:now AND kind='download'")
@@ -5517,6 +5521,7 @@ class Store:
         created_at: float,
         stored_at: float | None,
         message_id: int | None = None,
+        live: bool = False,
     ) -> StoredFile:
         with self.sql.tx():
             self.sql.run(
@@ -5534,6 +5539,7 @@ class Store:
                     "state": state,
                     "created_at": created_at,
                     "stored_at": stored_at,
+                    "live": 1 if live else 0,
                 },
             )
         got = self.file_get(file_id)
@@ -5594,6 +5600,13 @@ class Store:
         """Mark an unused grant used. False when it was already used or is not there."""
         with self.sql.tx():
             n = self.sql.run(GRANT_USE, {"used_at": used_at, "token_hash": token_hash})
+        return n == 1
+
+    def grant_begin_stream(self, token_hash: str, now: float, until: float) -> bool:
+        """Start an unused stream link (§65): it is used from now on, and the run may last until ``until``.
+        False when it was already used, expired or is not a stream link."""
+        with self.sql.tx():
+            n = self.sql.run(GRANT_BEGIN_STREAM, {"now": now, "until": until, "token_hash": token_hash})
         return n == 1
 
     def bind_files(self, room_id: int, message_id: int, file_ids: Sequence[str]) -> None:

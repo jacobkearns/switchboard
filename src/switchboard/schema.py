@@ -671,6 +671,7 @@ FILES = sa.Table(
     sa.Column("state", TEXT, nullable=False),
     sa.Column("created_at", REAL, nullable=False),
     sa.Column("stored_at", REAL),
+    sa.Column("live", INT, nullable=False, server_default=sa.text("0")),
     *per_engine(
         sqlite="length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'",
         postgresql="length(id) = 32 AND id !~ '[^0-9a-f]'",
@@ -682,6 +683,7 @@ FILES = sa.Table(
     check("length(uploader_name) BETWEEN 1 AND 100"),
     check("uploader_kind IN ('human','agent','meeting')"),
     check("state IN ('pending','stored')"),
+    check("live IN (0, 1)"),
 )
 sa.Index("files_room", FILES.c.room_id)
 sa.Index("files_message", FILES.c.message_id)
@@ -696,7 +698,7 @@ FILE_GRANTS = sa.Table(
     sa.Column("used_at", REAL),
     sa.Column("membership_id", INT),
     check("length(token_hash) = 64"),
-    check("kind IN ('upload','download')"),
+    check("kind IN ('upload','download','stream')"),
 )
 sa.Index("file_grants_file", FILE_GRANTS.c.file_id)
 

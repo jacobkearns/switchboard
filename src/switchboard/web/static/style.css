@@ -4398,3 +4398,16 @@ html.board-resizing { cursor: col-resize; user-select: none; -webkit-user-select
     margin: calc((var(--target) - 1lh) / -2) calc((var(--target) - 1em) / -2);
   }
 }
+
+/* A run streamed into the room (DESIGN.md §65): its status, and its log as it arrives. */
+.md-live-status { font-size: 0.85em; color: var(--muted); margin-left: 0.5em; }
+.md-live-status.running::before { content: "\25CF  "; color: var(--accent); }
+.md-live-status.ok { color: var(--green); }
+.md-live-status.bad { color: var(--danger); }
+.md-live {
+  display: block; margin: 0.5em 0 0; max-height: 18em; overflow: auto; padding: 0.5em 0.75em;
+  font: 0.8em/1.4 var(--mono);
+  white-space: pre-wrap; overflow-wrap: anywhere; border-radius: var(--r-sm);
+  background: var(--code-bg);
+}
+.md-live[hidden] { display: none; }
